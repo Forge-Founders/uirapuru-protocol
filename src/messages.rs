@@ -811,11 +811,47 @@ pub struct ProvisionResource {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RunBackup {
     pub backup_id: Uuid,
+    /// The resource dumped; the nil UUID for the hub's own database.
     pub resource_id: Uuid,
     /// e.g. `pg_dump`.
     pub backup_type: String,
     /// Container that holds the data (`resource_<name>`).
     pub container_name: String,
+    /// Database to dump; `app` when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub db_name: Option<String>,
+    /// Role `pg_dump` connects as inside the container; `postgres` when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub db_user: Option<String>,
+    /// `age` recipients (`age1...`): the dump is encrypted to every one of them before it is
+    /// written anywhere. Required with [`RunBackup::upload`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recipients: Vec<String>,
+    /// Where the encrypted dump goes. Absent: the old behavior, a plain file in the agent's
+    /// backups directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload: Option<BackupUpload>,
+}
+
+/// A presigned `PUT` for one object: the storage credential stays with the hub.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BackupUpload {
+    /// The presigned URL. A credential for one object, for a short time: never log it.
+    pub url: String,
+    /// The object key, echoed in the report.
+    pub key: String,
+}
+
+/// What an uploaded backup reports (the command result, as JSON).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BackupReport {
+    pub backup_id: Uuid,
+    /// The object key it was uploaded to.
+    pub key: String,
+    /// Size of the encrypted file sent.
+    pub bytes: u64,
+    /// SHA-256 of the encrypted file sent, in hex.
+    pub sha256: String,
 }
 
 /// Administrative steps on a shared data plane (PostgreSQL, Valkey, NATS) that runs on the agent's
@@ -1160,6 +1196,43 @@ pub enum HubMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_backup_without_upload_reads_and_writes_as_before() {
+        // The struct as agents before the upload know it.
+        #[derive(Serialize, Deserialize, PartialEq, Debug)]
+        struct Before {
+            backup_id: Uuid,
+            resource_id: Uuid,
+            backup_type: String,
+            container_name: String,
+        }
+        let before = Before {
+            backup_id: Uuid::now_v7(),
+            resource_id: Uuid::now_v7(),
+            backup_type: "pg_dump".into(),
+            container_name: "resource_db".into(),
+        };
+        let old_bytes = rmp_serde::to_vec_named(&before).unwrap();
+        let b: RunBackup = rmp_serde::from_slice(&old_bytes).unwrap();
+        assert_eq!(
+            (b.db_name.as_deref(), b.recipients.len(), b.upload.is_none()),
+            (None, 0, true)
+        );
+        // Without the new fields, the hub sends exactly what an old agent expects.
+        assert_eq!(rmp_serde::to_vec_named(&b).unwrap(), old_bytes);
+        // And an old agent reads a command with them (unknown fields are ignored).
+        let with = RunBackup {
+            recipients: vec!["age1xyz".into()],
+            upload: Some(BackupUpload {
+                url: "https://s3/x".into(),
+                key: "k".into(),
+            }),
+            ..b
+        };
+        let read: Before = rmp_serde::from_slice(&rmp_serde::to_vec_named(&with).unwrap()).unwrap();
+        assert_eq!(read, before);
+    }
     use crate::session::Session;
 
     fn pair() -> (Session, Session) {
@@ -1814,6 +1887,13 @@ mod tests {
                 resource_id: id(),
                 backup_type: "pg_dump".into(),
                 container_name: "resource_db".into(),
+                db_name: Some("uirapuru".into()),
+                db_user: Some("uirapuru".into()),
+                recipients: vec!["age1xyz".into()],
+                upload: Some(BackupUpload {
+                    url: "https://s3.example.com/b/k?X-Amz-Signature=x".into(),
+                    key: "uirapuru/hub/k.dump.age".into(),
+                }),
             }),
             CommandKind::SharedAdmin(Box::new(SharedAdmin {
                 steps: vec![
